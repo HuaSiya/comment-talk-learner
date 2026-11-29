@@ -41,6 +41,22 @@ _EM_TAG_RE = re.compile(r"</?em[^>]*>")
 class BiliError(RuntimeError):
     """B站接口异常（含风控 -352 / HTTP 412）。"""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+
+    @property
+    def is_risk_control(self) -> bool:
+        """-352/-412 或 HTTP 412 都视为风控，调用方应停止本轮抓取。"""
+        return self.code in {-352, -412} or self.http_status == 412
+
 
 def extract_bvid(text: str) -> str:
     """从文本里提取 BV 号；没有则返回空字符串。"""
@@ -84,6 +100,7 @@ class BiliClient:
         self._sessdata = (sessdata or "").strip()
         self._last_request = 0.0
         self._cookie = ""
+        self._cookie_ready = False
         self._mixin_key: str | None = None
         self._mixin_at = 0.0
 
@@ -112,10 +129,14 @@ class BiliClient:
                     return response.read()
             except urllib.error.HTTPError as exc:
                 last_error = exc
-                if exc.code in {412, 429, 500, 502, 503, 504} and attempt < self.max_retries:
+                # 412 是风控信号，重试通常只会加重风控；直接交给上层停止本轮。
+                if exc.code != 412 and exc.code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
                     time.sleep(self.retry_backoff * (attempt + 1))
                     continue
-                raise BiliError(f"HTTP {exc.code}: {url[:120]}") from exc
+                raise BiliError(
+                    f"HTTP {exc.code}: {url[:120]}",
+                    http_status=exc.code,
+                ) from exc
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 if attempt < self.max_retries:
@@ -142,26 +163,35 @@ class BiliClient:
         payload = self._raw_json(url)
         code = payload.get("code")
         if code in {-352, -412}:
-            raise BiliError(f"触发风控({code})，请降低频率或稍后再试")
+            raise BiliError(f"触发风控({code})，请降低频率或稍后再试", code=code)
         if code != 0:
-            raise BiliError(f"接口返回 code={code} msg={payload.get('message')}")
+            raise BiliError(f"接口返回 code={code} msg={payload.get('message')}", code=code)
         return payload
 
     def _ensure_cookie(self) -> str:
-        """匿名指纹 cookie（buvid3/buvid4）；缺了它部分接口会 -101/-352。"""
-        if self._cookie:
+        """匿名指纹 cookie（buvid3/buvid4）+ 可选 SESSDATA。
+
+        ``_cookie_ready`` 保证只尝试一次；即使 buvid 接口失败，SESSDATA
+        仍会带上，不会出现“配置了登录 Cookie 却完全没用上”的情况。
+        """
+        if self._cookie_ready:
             return self._cookie
+        self._cookie_ready = True
+        parts: list[str] = []
         try:
             spi = self._raw_json("https://api.bilibili.com/x/frontend/finger/spi")
             data = spi.get("data") or {}
             b3 = _as_str(data.get("b_3"))
             b4 = _as_str(data.get("b_4"))
             if b3:
-                self._cookie = f"buvid3={b3}; buvid4={b4}"
-                if self._sessdata:
-                    self._cookie += f"; SESSDATA={self._sessdata}"
+                parts.append(f"buvid3={b3}")
+                if b4:
+                    parts.append(f"buvid4={b4}")
         except BiliError as exc:
             logger.debug("取 buvid 失败，继续裸请求: %s", exc)
+        if self._sessdata:
+            parts.append(f"SESSDATA={self._sessdata}")
+        self._cookie = "; ".join(parts)
         return self._cookie
 
     # ---------------- WBI 签名 ----------------
@@ -425,7 +455,7 @@ class BiliClient:
                         )
                     )
                 except BiliError as exc:
-                    if "风控" in str(exc):
+                    if exc.is_risk_control:
                         raise
                     logger.debug("楼中楼读取失败(忽略): %s", exc)
                     continue

@@ -56,6 +56,14 @@ class MeaningfulTests(unittest.TestCase):
     def test_long_english_dropped(self):
         self.assertFalse(is_meaningful_comment("hello world this is english")[0])
 
+    def test_tieba_terms_only_apply_to_tieba(self):
+        self.assertTrue(
+            is_meaningful_comment("开车注意安全", formulaic_filter=True, platform="bili")[0]
+        )
+        self.assertFalse(
+            is_meaningful_comment("开车注意安全", formulaic_filter=True, platform="tieba")[0]
+        )
+
 
 class PrepareCommentsTests(unittest.TestCase):
     def test_ids_and_cross_video_dedup(self):
@@ -191,6 +199,31 @@ class CandidateTests(unittest.TestCase):
         self.assertIsNone(candidate)
         self.assertIn("黑话", reason)
 
+    def test_quote_with_ellipsis_matched_by_parts(self):
+        comments = {1: "八天也比不上人家半天，真的服了"}
+        item = {
+            "situation": "对比差距很大时",
+            "style": "用「八天也比不上……半天」吐槽差距",
+            "evidence_ids": [1],
+            "confidence": 0.9,
+            "taboo": "none",
+        }
+        candidate, reason = normalize_candidate(item, comments_by_id=comments)
+        self.assertIsNotNone(candidate, reason)
+
+    def test_quote_with_ellipsis_missing_part_rejected(self):
+        comments = {1: "八天也比不上人家半天，真的服了"}
+        item = {
+            "situation": "对比差距很大时",
+            "style": "用「八天也比不上……一年」吐槽差距",
+            "evidence_ids": [1],
+            "confidence": 0.9,
+            "taboo": "none",
+        }
+        candidate, reason = normalize_candidate(item, comments_by_id=comments)
+        self.assertIsNone(candidate)
+        self.assertIn("不在证据", reason)
+
 
 class PromptTests(unittest.TestCase):
     def test_extract_prompt_contains_ids_and_schema(self):
@@ -198,6 +231,7 @@ class PromptTests(unittest.TestCase):
         self.assertIn('"id": 7', prompt)
         self.assertIn("evidence_ids", prompt)
         self.assertIn("最多 3 条", prompt)
+        self.assertIn("不要用“……”省略", prompt)
 
     def test_review_prompt_contains_candidates(self):
         prompt = build_review_prompt(

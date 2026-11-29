@@ -19,6 +19,7 @@ from local_bilibili_comment_learner.quality import (  # noqa: E402
     comment_quality_score,
     is_formulaic_bili_comment,
     is_formulaic_expression,
+    is_formulaic_tieba_comment,
     is_pure_reaction,
 )
 
@@ -162,8 +163,13 @@ class CommentQualityV2Tests(unittest.TestCase):
             "加群看主页",
             "看头像私信",
         ):
-            self.assertTrue(is_formulaic_bili_comment(text)[0], text)
+            self.assertTrue(is_formulaic_tieba_comment(text)[0], text)
         self.assertFalse(is_formulaic_bili_comment("我昨天在吧里也遇到类似的事")[0])
+
+    def test_tieba_terms_do_not_affect_bili_comments(self):
+        for text in ("开车注意安全", "沙发躺着看视频真舒服", "这个种子发芽了"):
+            self.assertFalse(is_formulaic_bili_comment(text)[0], text)
+            self.assertTrue(is_formulaic_tieba_comment("开车")[0])
 
     def test_tieba_bot_author_and_unknown_metadata(self):
         bot_meta = {

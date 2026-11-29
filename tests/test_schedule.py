@@ -86,6 +86,14 @@ class ShouldRunTests(unittest.TestCase):
         self.assertTrue(run)
         self.assertEqual(reason, "startup_catchup")
 
+    def test_startup_missed_within_one_hour_still_skipped(self):
+        now = at(4, 45)
+        run, reason = should_run(
+            now, default_state(), config(run_on_start_if_missed=False), startup=True
+        )
+        self.assertFalse(run)
+        self.assertEqual(reason, "startup_missed")
+
     def test_skip_date(self):
         state = default_state()
         state["skip_date"] = day_key(at(4, 0))
@@ -114,6 +122,15 @@ class NextRunTests(unittest.TestCase):
         state["last_success_date"] = day_key(now)
         upcoming = next_run_at(now, state, config())
         self.assertEqual(upcoming.date(), (now + timedelta(days=1)).date())
+
+    def test_retry_time_is_shown(self):
+        now = at(5, 0)
+        retry_at = now + timedelta(minutes=10)
+        state = default_state()
+        state["last_attempt_date"] = day_key(now)
+        state["failures_today"] = 1
+        state["next_retry_at"] = retry_at.timestamp()
+        self.assertEqual(next_run_at(now, state, config()), retry_at)
 
 
 class JitterTests(unittest.TestCase):

@@ -87,9 +87,8 @@ def should_run(
         return False, "waiting"
 
     if startup and not bool(_cfg_value(config, "run_on_start_if_missed", True)):
-        # 启动时已经错过太久，今天不再补跑；插件会把 skip_date 写成今天。
-        if local - scheduled > timedelta(hours=1):
-            return False, "startup_missed"
+        # 配置明确关闭启动补跑时，无论迟到多久今天都不再跑；插件会写 skip_date。
+        return False, "startup_missed"
     return True, "startup_catchup" if startup else "scheduled"
 
 
@@ -104,6 +103,14 @@ def next_run_at(now: datetime, state: dict[str, Any], config: Any) -> datetime:
     if state.get("last_success_date") == today or state.get("skip_date") == today:
         tomorrow = local + timedelta(days=1)
         return scheduled_at(tomorrow, hour, minute, jitter_minutes)
+    # 失败后还没用完重试次数时，状态里应展示重试时间，而不是明天的计划时间。
+    if (
+        state.get("last_attempt_date") == today
+        and int(state.get("failures_today") or 0) < int(_cfg_value(config, "max_retries_per_day", 2))
+    ):
+        retry_ts = float(state.get("next_retry_at") or 0)
+        if retry_ts > local.timestamp():
+            return datetime.fromtimestamp(retry_ts, SHANGHAI)
     if local < today_run:
         return today_run
     return scheduled_at(local + timedelta(days=1), hour, minute, jitter_minutes)

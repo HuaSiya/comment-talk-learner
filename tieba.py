@@ -428,7 +428,11 @@ class TiebaClient:
         raise TiebaError(f"贴吧请求失败：{last_error}")
 
     def _web_get(self, url: str) -> str:
-        """移动网页版请求；带 Cookie 时数据中心 IP 也能拿到吧帖/楼层。"""
+        """移动网页版请求；带 Cookie 时数据中心 IP 也能拿到吧帖/楼层。
+
+        网络错误/5xx/429 做有限重试；403/412（百度安全验证）不重试，
+        直接提示配置 Cookie，避免越试越黑。
+        """
         headers = {
             "User-Agent": MOBILE_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -438,18 +442,34 @@ class TiebaClient:
         if self.cookie:
             headers["Cookie"] = self.cookie
         request = urllib.request.Request(url, headers=headers)
-        with _FETCH_LOCK:
-            self._throttle()
-            try:
-                opener = self._opener or urllib.request
-                with opener.urlopen(request, timeout=self.timeout) as response:
-                    raw = response.read()
-            except urllib.error.HTTPError as exc:
-                if exc.code in {403, 412, 429}:
-                    raise TiebaError(f"贴吧网页触发百度安全验证/HTTP {exc.code}，请配置 cookie") from exc
-                raise TiebaError(f"贴吧网页 HTTP {exc.code}") from exc
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                raise TiebaError(f"贴吧网页网络错误：{exc}") from exc
+        raw = b""
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            with _FETCH_LOCK:
+                self._throttle()
+                try:
+                    opener = self._opener or urllib.request
+                    with opener.urlopen(request, timeout=self.timeout) as response:
+                        raw = response.read()
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code in {403, 412}:
+                        raise TiebaError(
+                            f"贴吧网页触发百度安全验证/HTTP {exc.code}，请配置 cookie"
+                        ) from exc
+                    last_error = exc
+                    if exc.code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
+                        time.sleep(self.retry_backoff * (attempt + 1))
+                        continue
+                    raise TiebaError(f"贴吧网页 HTTP {exc.code}") from exc
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    last_error = exc
+                    if attempt < self.max_retries:
+                        time.sleep(self.retry_backoff * (attempt + 1))
+                        continue
+                    raise TiebaError(f"贴吧网页网络错误：{exc}") from exc
+        else:
+            raise TiebaError(f"贴吧网页请求失败：{last_error}")
         page = raw.decode("utf-8", "ignore")
         if "百度安全验证" in page:
             raise TiebaError("贴吧网页触发百度安全验证，请配置 cookie")
@@ -716,7 +736,13 @@ def select_threads(
 ) -> list[dict[str, Any]]:
     """从吧帖列表里挑出值得读的帖子。"""
     keywords = [str(item).strip() for item in keywords if str(item).strip()]
-    exclude = re.compile(exclude_pattern, re.IGNORECASE) if exclude_pattern else None
+    exclude = None
+    if exclude_pattern:
+        try:
+            exclude = re.compile(exclude_pattern, re.IGNORECASE)
+        except re.error as exc:
+            # 配置里的正则写错不应中断整轮学习，只忽略这条排除规则。
+            logger.warning("exclude_title 正则无效，已忽略：%s", exc)
     candidates: list[dict[str, Any]] = []
     for thread in threads:
         tid = str(thread.get("tid") or "")

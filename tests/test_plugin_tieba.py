@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock
 
 from _helpers import load_package
@@ -16,7 +17,9 @@ from local_bilibili_comment_learner.plugin import (  # noqa: E402
     BilibiliCommentLearner,
     CommentLearnerConfig,
 )
+from local_bilibili_comment_learner.bili import BiliError  # noqa: E402
 from local_bilibili_comment_learner.state import default_state, record_imported  # noqa: E402
+from local_bilibili_comment_learner.schedule import SHANGHAI, day_key, should_run  # noqa: E402
 from local_bilibili_comment_learner.tieba import TiebaError  # noqa: E402
 
 
@@ -65,6 +68,31 @@ class ShortTieba:
         }
 
 
+class PartialTieba:
+    """有效楼层略少于目标，用于验证宽松接收。"""
+
+    POSTS = [
+        "我昨天在楼下看到有人骑车摔了，手机居然没事",
+        "老板临时改需求，我们加班到十点才走",
+        "这天气说变就变，出门记得带伞",
+        "排了半小时队，结果店家说卖完了",
+        "我妈非让我穿秋裤，说降温了",
+        "同事把咖啡洒键盘上，修了一下午",
+        "地铁上有人外放视频，全车都在看他",
+    ]
+
+    def bar_threads(self, bar, *, pages=2, limit=30):
+        return [{"tid": "partial1", "title": "楼层略少的帖子", "reply_num": 80, "abstract": ""}]
+
+    def thread(self, tid, *, pages=1, limit=30):
+        return {
+            "posts": [
+                {"content": text, "is_op": False, "agree": 1}
+                for text in self.POSTS
+            ]
+        }
+
+
 class MultiBarFake:
     """每个吧都有多个候选，用来验证 threads_per_bar 的分配。"""
 
@@ -76,14 +104,17 @@ class MultiBarFake:
         ]
 
     def thread(self, tid, *, pages=1, limit=30):
+        texts = [
+            f"{tid} 我昨天在楼下看到有人骑车摔了",
+            f"{tid} 老板临时改需求我们加班到十点",
+            f"{tid} 这天气说变就变出门记得带伞",
+            f"{tid} 排了半小时队结果店家说卖完了",
+            f"{tid} 同事把咖啡洒键盘上修了一下午",
+        ]
         return {
             "posts": [
-                {
-                    "content": f"{tid} 的回复内容第{i}条，这也太离谱了吧",
-                    "is_op": False,
-                    "agree": 3,
-                }
-                for i in range(5)
+                {"content": text, "is_op": False, "agree": 3}
+                for text in texts
             ]
         }
 
@@ -122,6 +153,7 @@ class SchemaLocalizationTests(unittest.TestCase):
         self.assertEqual(tieba["threads_per_bar"]["label"], "每吧达标帖子数")
         self.assertEqual(tieba["quality_filter"]["label"], "严格过滤公式化楼层")
         self.assertEqual(tieba["max_posts_per_thread"]["label"], "每帖有效楼层数")
+        self.assertEqual(tieba["accept_ratio"]["label"], "宽松接收比例")
         self.assertIn("51", tieba["min_replies"]["hint"])
 
 
@@ -217,6 +249,37 @@ class TiebaCollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("有效楼层 4/5" in item for item in warnings))
         self.assertTrue(any("贴吧达标帖子 0/1" in item for item in warnings))
 
+    async def test_partial_accept_ratio(self):
+        plugin = self.make_plugin()
+        plugin.set_plugin_config(
+            {
+                "plugin": {"config_version": "1.0.0"},
+                "sources": {},
+                "tieba": {
+                    "config_version": "1.0.0",
+                    "enabled": True,
+                    "bars": ["A吧"],
+                    "scan_pages": 1,
+                    "max_threads": 1,
+                    "threads_per_bar": 1,
+                    "thread_pages": 1,
+                    "min_replies": 10,
+                    "max_posts_per_thread": 10,
+                    "accept_ratio": 0.7,
+                    "min_post_chars": 6,
+                    "max_post_chars": 300,
+                    "include_op": False,
+                },
+            }
+        )
+        plugin._state = default_state()
+        comments, by_id, processed, next_id, warnings = await plugin._collect_tieba(
+            PartialTieba(), plugin.config.tieba, start_id=1
+        )
+        self.assertEqual(processed, ["partial1"])
+        self.assertEqual(len(comments), 7)
+        self.assertTrue(any("宽松比例接收" in item for item in warnings))
+
     async def test_threads_per_bar_quota(self):
         plugin = self.make_plugin()
         plugin.set_plugin_config(
@@ -233,6 +296,7 @@ class TiebaCollectionTests(unittest.IsolatedAsyncioTestCase):
                     "thread_pages": 1,
                     "min_replies": 10,
                     "max_posts_per_thread": 5,
+                    "quality_filter": False,
                     "min_post_chars": 6,
                     "max_post_chars": 300,
                     "include_op": False,
@@ -247,6 +311,28 @@ class TiebaCollectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(tid.startswith("1") for tid in processed))
         self.assertTrue(any(tid.startswith("2") for tid in processed))
         self.assertEqual(warnings, [])
+
+
+class RaisingBili:
+    """所有评论请求都触发 HTTP 412 风控。"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def comments(self, aid, **kwargs):
+        self.calls += 1
+        raise BiliError("HTTP 412", http_status=412)
+
+
+class RecordingBili:
+    """记录每次抓取请求的页数，返回空评论。"""
+
+    def __init__(self):
+        self.pages = None
+
+    def comments(self, aid, **kwargs):
+        self.pages = kwargs.get("pages")
+        return []
 
 
 class FakeBili:
@@ -334,6 +420,48 @@ class BiliCollectionQualityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_id, 1)
         self.assertTrue(any("有效评论 10/11" in item for item in warnings))
         self.assertTrue(any("B站达标视频 0/6" in item for item in warnings))
+
+    async def test_risk_control_stops_remaining_videos(self):
+        plugin = BilibiliCommentLearner()
+        plugin.set_plugin_config(
+            {
+                "plugin": {"config_version": "1.0.0"},
+                "sources": {"config_version": "1.0.0"},
+                "tieba": {},
+            }
+        )
+        plugin._state = default_state()
+        fake = RaisingBili()
+        comments, by_id, processed, next_id, warnings = await plugin._collect_comments(
+            fake,
+            [
+                {"bvid": "BV1", "aid": 1, "reply": 100},
+                {"bvid": "BV2", "aid": 2, "reply": 100},
+            ],
+            plugin.config.sources,
+        )
+        self.assertEqual(fake.calls, 1)
+        self.assertEqual(comments, [])
+        self.assertEqual(processed, [])
+
+    async def test_pages_include_filter_buffer(self):
+        plugin = BilibiliCommentLearner()
+        plugin.set_plugin_config(
+            {
+                "plugin": {"config_version": "1.0.0"},
+                "sources": {
+                    "config_version": "1.0.0",
+                    "max_comments_per_video": 40,
+                },
+                "tieba": {},
+            }
+        )
+        plugin._state = default_state()
+        fake = RecordingBili()
+        await plugin._collect_comments(
+            fake, [{"bvid": "BV1", "aid": 1, "reply": 100}], plugin.config.sources
+        )
+        self.assertGreaterEqual(fake.pages, 4)
 
     def test_reply_count_boundary(self):
         self.assertFalse(BilibiliCommentLearner._reply_count_ok(50, 50))
@@ -453,6 +581,61 @@ class QuotaGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "quota_exhausted")
         plugin._run_once.assert_not_awaited()
         self.assertIn("今日配额已用完", result["warnings"][0])
+        self.assertEqual(plugin._state["skip_date"], day_key(datetime.now(SHANGHAI)))
+
+
+class SchedulerStateTests(unittest.IsolatedAsyncioTestCase):
+    def make_plugin(self, *, write_to_db: bool = False):
+        plugin = BilibiliCommentLearner()
+        plugin.set_plugin_config(
+            {
+                "plugin": {
+                    "config_version": "1.0.0",
+                    "write_to_db": write_to_db,
+                    "max_expressions_per_day": 8,
+                    "max_total_imported": 100,
+                },
+                "sources": {},
+                "tieba": {},
+            }
+        )
+        plugin._lock = asyncio.Lock()
+        plugin._state = default_state()
+        plugin._run_once = AsyncMock(
+            return_value={
+                "videos": 0,
+                "tieba_threads": 0,
+                "comments": 0,
+                "candidates": 0,
+                "imported": [],
+                "failed_writes": 0,
+                "warnings": [],
+                "preview": [],
+            }
+        )
+        return plugin
+
+    async def test_scheduled_preview_marks_success(self):
+        plugin = self.make_plugin(write_to_db=False)
+        result = await plugin._run_guarded(trigger="scheduled")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(plugin._state["last_success_date"], day_key(datetime.now(SHANGHAI)))
+        run, reason = should_run(datetime.now(SHANGHAI), plugin._state, plugin.config.plugin)
+        self.assertFalse(run)
+        self.assertEqual(reason, "already_succeeded")
+
+    async def test_manual_preview_does_not_mark_success(self):
+        plugin = self.make_plugin(write_to_db=False)
+        await plugin._run_guarded(trigger="manual_preview", dry_run=True)
+        self.assertEqual(plugin._state["last_success_date"], "")
+
+    async def test_scheduled_preview_failure_sets_retry(self):
+        plugin = self.make_plugin(write_to_db=False)
+        plugin._run_once = AsyncMock(side_effect=RuntimeError("boom"))
+        result = await plugin._run_guarded(trigger="scheduled")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(plugin._state["failures_today"], 1)
+        self.assertGreater(plugin._state["next_retry_at"], 0)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,12 @@ from .tieba import TiebaClient, TiebaError, select_threads
 
 logger = logging.getLogger("bilibili_comment_learner")
 
+# 调度器触发的运行；手动命令不应影响“今天是否已经跑过”的判断。
+_SCHEDULED_TRIGGERS = frozenset({"scheduled", "startup_catchup", "retry"})
+
+# 读取表达库做去重/回滚时的扫描上限；超过时回滚不会擅自丢弃状态记录。
+_EXPRESSION_SCAN_LIMIT = 20000
+
 # 旧版把这些 B站字段放在 [plugin]；现在迁到 [sources]（B站来源）。
 _LEGACY_BILI_FIELDS = (
     "max_videos_per_run",
@@ -124,6 +130,7 @@ _CN_FIELD_LABELS = {
     "max_threads": "达标帖子总数",
     "threads_per_bar": "每吧达标帖子数",
     "thread_pages": "每帖楼层页数",
+    "accept_ratio": "宽松接收比例",
     "min_replies": "帖子回复数下限",
     "max_posts_per_thread": "每帖有效楼层数",
     "quality_filter": "严格过滤公式化楼层",
@@ -180,9 +187,10 @@ _CN_FIELD_DESCRIPTIONS = {
     "threads_per_bar": "每个吧最多保留几个达标帖子；楼层不足的帖子会跳过并继续找下一个。",
     "max_threads": "本轮最多保留几个达标帖子；0 表示由每吧达标帖子数 × 吧数决定。",
     "min_replies": "帖子回复数必须大于该值才读；设为 50 表示 51 条及以上才参与。",
-    "max_posts_per_thread": "过滤后每个帖子至少要保留多少条有效楼层；不足则跳过该帖。建议比帖子回复数下限低 5-10 层，否则过滤后很难达标。",
+    "max_posts_per_thread": "过滤后每个帖子希望保留的有效楼层数；达到宽松接收比例即可，建议比帖子回复数下限低 5-10 层。",
+    "accept_ratio": "过滤后有效楼层达到目标的多少比例就接收，避免只差几层就整帖丢弃；1.0 表示必须完全达标。",
     "transport": "auto=客户端接口失败自动切移动网页；web 需要 Cookie。",
-    "cookie": "贴吧登录 Cookie（BAIDUID/BDUSS/STOKEN），建议小号。",
+    "cookie": "贴吧登录 Cookie（BAIDUID/BDUSS/STOKEN），建议小号；环境变量 TIEBA_COOKIE 优先。",
 }
 
 _SECTION_FIELD_LABELS = {
@@ -576,8 +584,14 @@ class TiebaSection(PluginConfigBase):
     thread_pages: int = Field(
         default=1,
         ge=1,
-        le=5,
-        description="每个帖子最多翻几页楼层（每页约 30 楼）；系统会按目标有效楼层数自动多翻 1-2 页作为过滤缓冲。",
+        le=6,
+        description="每个帖子最多翻几页楼层（每页约 30 楼）；系统会按目标有效楼层数自动加 1 页作为过滤缓冲。",
+    )
+    accept_ratio: float = Field(
+        default=0.7,
+        ge=0.3,
+        le=1.0,
+        description="过滤后有效楼层达到目标的多少比例就接收，避免只差几层就整帖丢弃；1.0 表示必须完全达标。",
     )
     min_replies: int = Field(
         default=50,
@@ -749,8 +763,11 @@ class BilibiliCommentLearner(MaiBotPlugin):
             await asyncio.sleep(60)
 
     def _save_state(self) -> None:
+        path = getattr(self, "_state_path", None)
+        if path is None:
+            return
         try:
-            save_state(self._state_path, self._state)
+            save_state(path, self._state)
         except Exception:
             logger.exception("保存状态文件失败")
 
@@ -765,6 +782,7 @@ class BilibiliCommentLearner(MaiBotPlugin):
             now = datetime.now(SHANGHAI)
             now_ts = now.timestamp()
             today = day_key(now)
+            scheduled = trigger in _SCHEDULED_TRIGGERS
             if not preview_only:
                 day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
                 today_imported = imported_since(self._state, day_start)
@@ -774,6 +792,8 @@ class BilibiliCommentLearner(MaiBotPlugin):
                     logger.info(
                         "跳过学习：今日配额已用完（%s/%s）", today_imported, cfg.max_expressions_per_day
                     )
+                    self._state["skip_date"] = today
+                    self._save_state()
                     return {
                         "status": "quota_exhausted",
                         "trigger": trigger,
@@ -795,6 +815,8 @@ class BilibiliCommentLearner(MaiBotPlugin):
                     }
                 if remaining_total <= 0:
                     logger.info("跳过学习：累计导入上限已达到（%s 条）", cfg.max_total_imported)
+                    self._state["skip_date"] = today
+                    self._save_state()
                     return {
                         "status": "limit_reached",
                         "trigger": trigger,
@@ -812,6 +834,14 @@ class BilibiliCommentLearner(MaiBotPlugin):
                         "preview": [],
                         "elapsed": 0.0,
                     }
+                if self._state.get("last_attempt_date") != today:
+                    self._state["failures_today"] = 0
+                    self._state["next_retry_at"] = 0
+                self._state["last_attempt_date"] = today
+                self._state["last_attempt_at"] = now_ts
+            elif scheduled:
+                # 预览模式（write_to_db=false）也要记录尝试/成功日期，
+                # 否则调度器会认为今天还没跑过，每 60 秒重复抓取并调用模型。
                 if self._state.get("last_attempt_date") != today:
                     self._state["failures_today"] = 0
                     self._state["next_retry_at"] = 0
@@ -864,8 +894,21 @@ class BilibiliCommentLearner(MaiBotPlugin):
                             "failed_writes": failed_writes,
                         },
                     )
+                elif scheduled:
+                    self._state["last_success_date"] = today
+                    self._state["last_success_at"] = now_ts
+                    self._state["last_status"] = status
+                    self._state["last_error"] = ""
+                    self._state["failures_today"] = 0
+                    self._state["next_retry_at"] = 0
+                    self._save_state()
             except asyncio.CancelledError:
                 if not preview_only:
+                    self._state["last_status"] = "cancelled"
+                    self._state["last_error"] = "插件卸载或重启中断"
+                    self._state["next_retry_at"] = now_ts + 600
+                    self._save_state()
+                elif scheduled:
                     self._state["last_status"] = "cancelled"
                     self._state["last_error"] = "插件卸载或重启中断"
                     self._state["next_retry_at"] = now_ts + 600
@@ -905,8 +948,23 @@ class BilibiliCommentLearner(MaiBotPlugin):
                             "error": summary["error"][:200],
                         },
                     )
+                elif scheduled:
+                    self._state["last_status"] = "failed"
+                    self._state["last_error"] = summary["error"]
+                    self._state["failures_today"] = int(self._state.get("failures_today") or 0) + 1
+                    self._state["next_retry_at"] = now_ts + int(cfg.retry_interval_minutes) * 60
+                    record_history(
+                        self._state,
+                        {
+                            "at": now_ts,
+                            "trigger": trigger,
+                            "status": "failed",
+                            "error": summary["error"][:200],
+                        },
+                    )
+                    self._save_state()
             finally:
-                if not preview_only:
+                if not preview_only or scheduled:
                     self._save_state()
             return summary
 
@@ -1090,6 +1148,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
                     group.append(info)
                 except Exception as exc:  # noqa: BLE001
                     warnings.append(f"BV {bvid} 读取失败：{str(exc)[:80]}")
+                    if isinstance(exc, BiliError) and exc.is_risk_control:
+                        warnings.append("B站触发风控，停止本轮来源发现")
+                        return merge_video_lists(groups, limit=pool_limit), warnings
             groups.append(filtered(group, "view"))
 
         for uid in sources.up_uids[:10]:
@@ -1100,6 +1161,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 groups.append(filtered(raw, f"up:{uid}"))
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"UP {uid} 读取失败：{str(exc)[:80]}")
+                if isinstance(exc, BiliError) and exc.is_risk_control:
+                    warnings.append("B站触发风控，停止本轮来源发现")
+                    return merge_video_lists(groups, limit=pool_limit), warnings
 
         for keyword in sources.keywords[:10]:
             try:
@@ -1109,6 +1173,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 groups.append(filtered(raw, f"search:{keyword}"))
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"关键词「{keyword}」搜索失败：{str(exc)[:80]}")
+                if isinstance(exc, BiliError) and exc.is_risk_control:
+                    warnings.append("B站触发风控，停止本轮来源发现")
+                    return merge_video_lists(groups, limit=pool_limit), warnings
 
         for rid in sources.zone_rids[:10]:
             try:
@@ -1116,6 +1183,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 groups.append(filtered(raw, f"ranking:{rid}"))
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"分区 {rid} 排行读取失败：{str(exc)[:80]}")
+                if isinstance(exc, BiliError) and exc.is_risk_control:
+                    warnings.append("B站触发风控，停止本轮来源发现")
+                    return merge_video_lists(groups, limit=pool_limit), warnings
 
         if sources.popular_enabled:
             try:
@@ -1132,6 +1202,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 )
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"热门列表读取失败：{str(exc)[:80]}")
+                if isinstance(exc, BiliError) and exc.is_risk_control:
+                    warnings.append("B站触发风控，停止本轮来源发现")
+                    return merge_video_lists(groups, limit=pool_limit), warnings
 
         merged = merge_video_lists(groups, limit=pool_limit)
         return merged, warnings
@@ -1172,7 +1245,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
         next_id = int(start_id)
         target_videos = max(1, int(cfg.max_videos_per_run))
         target_comments = max(1, int(cfg.max_comments_per_video))
-        pages = max(1, math.ceil(target_comments / 20))
+        # 过滤会损失一部分评论；按目标多抓几页（最多 6 页），避免“40 条原始
+        # 评论永远凑不够 40 条有效”这种固定跳过。
+        pages = min(6, max(2, math.ceil(target_comments / 12)))
 
         for video in videos:
             if len(processed) >= target_videos:
@@ -1200,6 +1275,7 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 before_seen = set(seen_texts)
                 before_norm_count = len(seen_norms)
                 before_blocked = set(blocked_users)
+                video_stats: dict[str, int] = {}
                 prepared, _next = prepare_comments(
                     raw_comments,
                     source=bvid,
@@ -1214,7 +1290,7 @@ class BilibiliCommentLearner(MaiBotPlugin):
                     near_dedup=cfg.formulaic_filter,
                     seen_norms=seen_norms,
                     blocked_users=blocked_users,
-                    filter_stats=filter_stats,
+                    filter_stats=video_stats,
                 )
                 prepared.sort(
                     key=lambda item: (
@@ -1236,13 +1312,15 @@ class BilibiliCommentLearner(MaiBotPlugin):
                     )
                     continue
                 next_id = max(int(item["id"]) for item in prepared) + 1
+                for reason, count in video_stats.items():
+                    filter_stats[reason] = filter_stats.get(reason, 0) + count
                 for item in prepared:
                     comments.append(item)
                     comments_by_id[int(item["id"])] = str(item["text"])
                 processed.append(bvid)
             except BiliError as exc:
                 warnings.append(f"{bvid} 评论读取失败：{str(exc)[:100]}")
-                if "风控" in str(exc):
+                if exc.is_risk_control:
                     break
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"{bvid} 处理失败：{type(exc).__name__}: {str(exc)[:100]}")
@@ -1284,10 +1362,11 @@ class BilibiliCommentLearner(MaiBotPlugin):
     # ---------------- 贴吧抓取 ----------------
 
     def _build_tieba_client(self, cfg: TiebaSection) -> TiebaClient:
+        cookie = (os.environ.get("TIEBA_COOKIE") or cfg.cookie or "").strip()
         return TiebaClient(
             timeout=cfg.request_timeout,
             rate_limit=cfg.rate_limit_seconds,
-            cookie=cfg.cookie,
+            cookie=cookie,
             proxy=cfg.proxy,
             transport=cfg.transport,
             max_retries=cfg.max_request_retries,
@@ -1306,6 +1385,7 @@ class BilibiliCommentLearner(MaiBotPlugin):
         processed: list[str] = []
         warnings: list[str] = []
         seen_texts: set[str] = set()
+        seen_norms: list[str] = []
         filter_stats: dict[str, int] = {}
         seen_tids = {
             str(tid)
@@ -1319,16 +1399,22 @@ class BilibiliCommentLearner(MaiBotPlugin):
         if total_target <= 0:
             total_target = per_bar * len(bars) if per_bar > 0 else 4
         target_posts = max(1, int(cfg.max_posts_per_thread))
+        accept_ratio = max(0.3, min(1.0, float(getattr(cfg, "accept_ratio", 0.7) or 0.7)))
+        accept_floor = max(5, min(target_posts, math.ceil(target_posts * accept_ratio)))
+        if accept_floor < target_posts:
+            warnings.append(
+                f"贴吧每帖目标 {target_posts} 层，过滤后至少 {accept_floor} 层即接收"
+                f"（宽松比例 {accept_ratio:.0%}）"
+            )
         if target_posts >= max(1, int(cfg.min_replies)):
             warnings.append(
                 f"每帖有效楼层目标 {target_posts} ≥ 帖子回复数下限 {cfg.min_replies}，"
                 "过滤后可能很难达标；建议目标比下限低 5-10 层"
             )
-        # 目标 30 层时过滤损耗较大，至少翻 3 页；更大目标继续增加，最多 5 页。
-        buffer_pages = 2 if target_posts >= 30 else 1
+        # 过滤损耗通常较大，按目标多翻 1 页；最多 6 页。
         thread_pages = max(
             int(cfg.thread_pages),
-            min(5, math.ceil(target_posts / 30) + buffer_pages),
+            min(6, math.ceil(target_posts / 20) + 1),
         )
         if per_bar > 0 and total_target < per_bar * len(bars):
             warnings.append(
@@ -1336,7 +1422,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
             )
         if total_target > 12:
             warnings.append(
-                f"本轮目标 {total_target} 个达标帖子（每帖需 {target_posts} 条有效楼层），请求和模型调用较多；可用 max_threads 限制"
+                f"本轮目标 {total_target} 个达标帖子"
+                f"（每帖目标 {target_posts} 层，至少 {accept_floor} 层接收），"
+                "请求和模型调用较多；可用 max_threads 限制"
             )
 
         for bar in bars:
@@ -1373,6 +1461,8 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 if not tid:
                     continue
                 before_seen = set(seen_texts)
+                before_norm_count = len(seen_norms)
+                thread_stats: dict[str, int] = {}
                 try:
                     data = await asyncio.to_thread(
                         client.thread, tid, pages=thread_pages, limit=30
@@ -1400,9 +1490,12 @@ class BilibiliCommentLearner(MaiBotPlugin):
                         banned_words=self.config.plugin.banned_words,
                         seen_keys=seen_texts,
                         formulaic_filter=cfg.quality_filter,
-                        reaction_keep_ratio=0.08,
-                        ai_bot_threshold=60,
-                        filter_stats=filter_stats,
+                        reaction_keep_ratio=self.config.sources.reaction_keep_ratio,
+                        ai_bot_threshold=self.config.sources.ai_bot_threshold,
+                        near_dedup=cfg.quality_filter,
+                        seen_norms=seen_norms,
+                        platform="tieba",
+                        filter_stats=thread_stats,
                     )
                     prepared.sort(
                         key=lambda item: (
@@ -1412,17 +1505,25 @@ class BilibiliCommentLearner(MaiBotPlugin):
                         reverse=True,
                     )
                     prepared = prepared[:target_posts]
-                    if len(prepared) < target_posts:
+                    if len(prepared) < accept_floor:
                         seen_texts.clear()
                         seen_texts.update(before_seen)
+                        del seen_norms[before_norm_count:]
                         warnings.append(
-                            f"贴吧帖子 {tid} 有效楼层 {len(prepared)}/{target_posts}，跳过并补下一个"
+                            f"贴吧帖子 {tid} 有效楼层 {len(prepared)}/{target_posts}，"
+                            f"低于接收下限 {accept_floor}，跳过并补下一个"
                         )
                         continue
+                    if len(prepared) < target_posts:
+                        warnings.append(
+                            f"贴吧帖子 {tid} 有效楼层 {len(prepared)}/{target_posts}，按宽松比例接收"
+                        )
                     seen_tids.add(tid)
                     processed.append(tid)
                     bar_processed += 1
                     next_id = max(int(item["id"]) for item in prepared) + 1
+                    for reason, count in thread_stats.items():
+                        filter_stats[reason] = filter_stats.get(reason, 0) + count
                     for item in prepared:
                         comments.append(item)
                         comments_by_id[int(item["id"])] = str(item["text"])
@@ -1437,7 +1538,8 @@ class BilibiliCommentLearner(MaiBotPlugin):
             )
         if len(processed) < total_target:
             warnings.append(
-                f"贴吧达标帖子 {len(processed)}/{total_target}（每帖需 {target_posts} 条有效楼层）"
+                f"贴吧达标帖子 {len(processed)}/{total_target}"
+                f"（每帖目标 {target_posts} 层，至少 {accept_floor} 层接收）"
             )
         if not processed:
             warnings.append("贴吧没有取到达标帖子（检查 bars、min_replies、max_posts_per_thread 或风控）")
@@ -1622,9 +1724,15 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 model_name="Expression",
                 query_type="get",
                 filters={"session_id": None},
-                limit=5000,
+                limit=_EXPRESSION_SCAN_LIMIT,
             )
-            return self._rows_of(result)
+            rows = self._rows_of(result)
+            if len(rows) >= _EXPRESSION_SCAN_LIMIT:
+                logger.warning(
+                    "表达库记录达到扫描上限 %s 条，本轮去重可能不完整",
+                    _EXPRESSION_SCAN_LIMIT,
+                )
+            return rows
         except Exception as exc:  # noqa: BLE001
             logger.warning("读取现有表达失败，本轮只做轮内去重：%s", exc)
             return []
@@ -1650,9 +1758,11 @@ class BilibiliCommentLearner(MaiBotPlugin):
             limit = remaining_total
         selected: list[dict[str, Any]] = []
         skipped = 0
+        quota_skipped = 0
         for candidate in candidates:
             if len(selected) >= limit:
                 skipped += 1
+                quota_skipped += 1
                 continue
             bad, reason = is_bad_style(str(candidate.get("style") or ""), max_chars=60)
             if bad:
@@ -1670,8 +1780,8 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 continue
             selected.append(candidate)
         message = ""
-        if len(selected) >= limit and len(candidates) > len(selected) + skipped:
-            message = f"本轮候选超过配额，按 {limit} 条截断"
+        if quota_skipped:
+            message = f"本轮候选超过配额，按 {limit} 条截断（{quota_skipped} 条未处理）"
         return selected, skipped, message
 
     async def _write_candidates(
@@ -2020,18 +2130,24 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 model_name="Expression",
                 query_type="get",
                 filters={"session_id": None},
-                limit=5000,
+                limit=_EXPRESSION_SCAN_LIMIT,
             )
             rows = {str(item.get("id")): item for item in self._rows_of(result) if item.get("id") is not None}
         except Exception as exc:  # noqa: BLE001
             return f"❌ 读取表达库失败：{str(exc)[:160]}"
 
+        # 表达库超过扫描上限时，没读到的记录不能当成“已不存在”而被移出状态，
+        # 否则这些表达以后再也无法通过 /学说话回滚 删除。
+        scan_truncated = len(rows) >= _EXPRESSION_SCAN_LIMIT
         deleted = 0
         missing = 0
         kept = 0
         for expression_id, snapshot in list(imported.items()):
             row = rows.get(str(expression_id))
             if not row:
+                if scan_truncated:
+                    kept += 1
+                    continue
                 missing += 1
                 imported.pop(expression_id, None)
                 continue
@@ -2053,8 +2169,9 @@ class BilibiliCommentLearner(MaiBotPlugin):
                 logger.exception("回滚表达 %s 失败", expression_id)
                 kept += 1
         self._save_state()
+        note = "；表达库超过扫描上限，部分记录未确认" if len(rows) >= _EXPRESSION_SCAN_LIMIT else ""
         return (
-            f"🧹 回滚完成：删除 {deleted} 条，保留 {kept} 条（人工修改或内容已变化），"
+            f"🧹 回滚完成：删除 {deleted} 条，保留 {kept} 条（人工修改、内容已变化或未确认{note}），"
             f"库中已不存在 {missing} 条。"
         )
 

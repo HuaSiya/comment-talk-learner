@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+import urllib.error
 
 from _helpers import load_package
 
@@ -118,6 +119,34 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(calls, [0])
 
 
+class WebRetryTests(unittest.TestCase):
+    def test_web_get_retries_transient_error(self):
+        client = TiebaClient(rate_limit=0, max_retries=1, retry_backoff=0)
+        calls = []
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return "<html>正常页面</html>".encode("utf-8")
+
+        class Opener:
+            def urlopen(self, request, timeout=0):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise urllib.error.URLError("dns")
+                return Response()
+
+        client._opener = Opener()
+        page = client._web_get("https://tieba.baidu.com/mo/q/m")
+        self.assertIn("正常页面", page)
+        self.assertEqual(len(calls), 2)
+
+
 class WebParseTests(unittest.TestCase):
     def test_bar_threads_html(self):
         page = """
@@ -198,6 +227,16 @@ class SelectThreadsTests(unittest.TestCase):
         ]
         selected = select_threads(threads, seen=set(), min_replies=30, max_threads=10)
         self.assertEqual([item["tid"] for item in selected], ["2"])
+
+    def test_invalid_exclude_regex_does_not_crash(self):
+        selected = select_threads(
+            self.threads,
+            seen=set(),
+            min_replies=0,
+            max_threads=10,
+            exclude_pattern="[",
+        )
+        self.assertEqual(len(selected), 5)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
-"""B站评论质量过滤：剔除公式化套话、玩梗、标题党和无意义评论。
+"""B站/贴吧评论质量过滤：剔除公式化套话、玩梗、标题党和无意义评论。
 
-这里的规则只用于 B站评论取样（``formulaic_filter=true``）；贴吧暂不启用
-严格过滤。但 ``is_formulaic_expression`` 会在候选校验阶段对所有来源生效，
-避免模型把“火钳刘明”“下次一定”这类固定说法当成可复用的说话方式。
+B站评论只应用通用规则和 B站词表；贴吧楼层额外追加水楼、互粉、资源、
+交易等贴吧模板（``is_formulaic_tieba_comment``）。``is_formulaic_expression``
+会在候选校验阶段对所有来源生效，避免模型把“火钳刘明”“下次一定”这类固定
+说法当成可复用的说话方式。
 """
 from __future__ import annotations
 
@@ -799,34 +800,38 @@ def compact_text(text: str) -> str:
     return _STRIP_RE.sub("", normalized.lower())
 
 
-def is_hard_formulaic_text(text: str) -> tuple[bool, str]:
-    """只检查明确的套话/梗/模板句式，不检查泛化捧场。"""
+def is_hard_formulaic_text(text: str, *, include_tieba: bool = False) -> tuple[bool, str]:
+    """只检查明确的套话/梗/模板句式，不检查泛化捧场。
+
+    ``include_tieba=False`` 用于 B站评论，避免把“开车/种子/沙发”等日常词
+    误判成贴吧水楼；贴吧来源应传 ``True``。
+    """
     compact = compact_text(text)
     if not compact:
         return False, ""
     for term in _HARD_TERMS:
         if term in compact:
             return True, term
-    for term in _TIEBA_HARD_TERMS:
-        if term in compact:
-            return True, f"贴吧套话：{term}"
-    for pattern, label in _TIEBA_PATTERNS:
-        if pattern.search(compact):
-            return True, label
+    if include_tieba:
+        for term in _TIEBA_HARD_TERMS:
+            if term in compact:
+                return True, f"贴吧套话：{term}"
+        for pattern, label in _TIEBA_PATTERNS:
+            if pattern.search(compact):
+                return True, label
     for pattern, label in _FORMULA_PATTERNS:
         if pattern.search(compact):
             return True, label
     return False, ""
 
 
-def is_formulaic_bili_comment(text: str) -> tuple[bool, str]:
-    """判断一条 B站评论是否属于公式化/玩梗/标题党/无意义评论。"""
+def _formulaic_comment(text: str, *, include_tieba: bool) -> tuple[bool, str]:
     compact = compact_text(text)
     if not compact:
         return True, "只有标点或表情"
-    hard, reason = is_hard_formulaic_text(text)
+    hard, reason = is_hard_formulaic_text(text, include_tieba=include_tieba)
     if hard:
-        return True, f"公式化B站套话（{reason}）"
+        return True, f"公式化套话（{reason}）"
     if _GENERIC_RE.fullmatch(compact):
         return True, "纯捧场/语气词"
     if _PRAISE_ONLY_RE.fullmatch(compact):
@@ -846,23 +851,33 @@ def is_formulaic_bili_comment(text: str) -> tuple[bool, str]:
     return False, ""
 
 
+def is_formulaic_bili_comment(text: str) -> tuple[bool, str]:
+    """判断一条 B站评论是否属于公式化/玩梗/标题党/无意义评论。"""
+    return _formulaic_comment(text, include_tieba=False)
+
+
+def is_formulaic_tieba_comment(text: str) -> tuple[bool, str]:
+    """判断一条贴吧楼层是否属于水楼/顶帖/互粉/资源等公式化内容。"""
+    return _formulaic_comment(text, include_tieba=True)
+
+
 def is_formulaic_expression(style: str, examples: Iterable[str] = ()) -> tuple[bool, str]:
     """检查模型抽出的表达本身是否是公式化评论或评论区元描述。"""
     text = str(style or "").strip()
     compact = compact_text(text)
     if not compact:
         return True, "空表达"
-    hard, reason = is_hard_formulaic_text(text)
+    hard, reason = is_hard_formulaic_text(text, include_tieba=True)
     if hard:
         return True, f"表达含公式化套话（{reason}）"
     for fragment in _QUOTE_RE.findall(text):
-        hard, reason = is_hard_formulaic_text(fragment)
+        hard, reason = is_hard_formulaic_text(fragment, include_tieba=True)
         if hard:
             return True, f"引用的是公式化评论（{reason}）"
     meta = _META_STYLE_RE.search(compact)
     if meta:
         return True, f"表达在描述评论区/平台行为（{meta.group(0)}）"
     evidence = [str(item).strip() for item in examples if str(item).strip()]
-    if evidence and all(is_formulaic_bili_comment(item)[0] for item in evidence):
+    if evidence and all(is_formulaic_tieba_comment(item)[0] for item in evidence):
         return True, "证据都是公式化/无意义评论"
     return False, ""

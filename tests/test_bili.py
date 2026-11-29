@@ -151,6 +151,27 @@ class CommentsPagingTests(unittest.TestCase):
         self.assertEqual([item["message"] for item in comments], ["根评论", "楼中楼一", "楼中楼二"])
 
 
+class RiskControlTests(unittest.TestCase):
+    def test_error_flags(self):
+        self.assertTrue(BiliError("HTTP 412", http_status=412).is_risk_control)
+        self.assertTrue(BiliError("风控", code=-352).is_risk_control)
+        self.assertFalse(BiliError("HTTP 500", http_status=500).is_risk_control)
+
+    def test_sessdata_used_when_buvid_fails(self):
+        client = BiliClient(rate_limit=0, sessdata="abc")
+        calls = []
+
+        def fail(url):
+            calls.append(url)
+            raise BiliError("spi failed")
+
+        client._raw_json = fail  # type: ignore[method-assign]
+        cookie = client._ensure_cookie()
+        self.assertIn("SESSDATA=abc", cookie)
+        self.assertEqual(client._ensure_cookie(), cookie)
+        self.assertEqual(len(calls), 1)
+
+
 class MergeTests(unittest.TestCase):
     def test_round_robin_priorities(self):
         groups = [

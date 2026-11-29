@@ -17,6 +17,7 @@ from .quality import (
     is_bot_or_ai_comment,
     is_formulaic_bili_comment,
     is_formulaic_expression,
+    is_formulaic_tieba_comment,
     is_pure_reaction,
     is_toxic_or_private,
     should_keep_reaction,
@@ -38,6 +39,7 @@ _GENERIC_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTE_RE = re.compile(r"[「『“\"]([^」』”\"]{2,30})[」』”\"]")
+_ELLIPSIS_RE = re.compile(r"(?:…+|\.{3,})")
 
 # 广告、引战、抽奖等明显不适合学习的评论
 DEFAULT_BANNED_WORDS = (
@@ -113,6 +115,7 @@ def is_meaningful_comment(
     reaction_keep_ratio: float = 0.0,
     ai_bot_threshold: int = 60,
     meta: dict[str, Any] | None = None,
+    platform: str = "bili",
 ) -> tuple[bool, str]:
     """判断一条评论是否值得喂给模型。
 
@@ -150,7 +153,8 @@ def is_meaningful_comment(
             if should_keep_reaction(text, reaction_keep_ratio):
                 return True, ""
             return False, "纯反应（未命中保留比例）"
-        formulaic, reason = is_formulaic_bili_comment(text)
+        checker = is_formulaic_tieba_comment if platform == "tieba" else is_formulaic_bili_comment
+        formulaic, reason = checker(text)
         if formulaic:
             return False, reason
 
@@ -183,6 +187,7 @@ def prepare_comments(
     seen_norms: list[str] | None = None,
     blocked_users: set[str] | None = None,
     filter_stats: dict[str, int] | None = None,
+    platform: str = "bili",
 ) -> tuple[list[dict[str, Any]], int]:
     """清洗、过滤、去重一批原始评论，并分配连续 id。
 
@@ -230,6 +235,7 @@ def prepare_comments(
             reaction_keep_ratio=reaction_keep_ratio,
             ai_bot_threshold=ai_bot_threshold,
             meta=meta,
+            platform=platform,
         )
         if not ok:
             if reason.startswith("AI/Bot") and user_key and blocked_users is not None:
@@ -309,7 +315,7 @@ def build_extract_prompt(comments: list[dict[str, Any]], *, max_candidates: int 
 - 每条候选包含 situation、style、evidence_ids、confidence、taboo；
 - situation 是不超过 30 字的情境描述，不要写具体人名/作品名；
 - style 是不超过 60 字的说话方式，尽量写成“用……”“先……再……”这样的可执行描述；
-- style 里如果用「」或“”引用原话，引号内必须是发言里真实出现的片段；
+- style 里如果用「」或“”引用原话，引号内必须是发言里真实出现的连续片段；不要用“……”省略，必要时分别加引号；
 - evidence_ids 是支撑这条表达的发言 id 数组，至少 1 个，必须是上面真实存在的 id；
 - confidence 是 0 到 1 的小数；
 - taboo 只能是 none、mild、strong 之一，涉及冒犯/敏感内容时标 strong；
@@ -409,6 +415,24 @@ def _evidence_texts(evidence_ids: list[int], comments_by_id: dict[int, str]) -> 
     return [comments_by_id[item] for item in evidence_ids if item in comments_by_id]
 
 
+def _fragment_in_evidence(fragment: str, normalized_evidence: list[str]) -> bool:
+    """校验引号片段是否来自证据评论。
+
+    模型经常用“前半句……后半句”概括原文；这里允许用省略号把片段切成
+    多段，只要每一段都能在证据里找到，就算引用成立。
+    """
+    normalized = normalize_for_match(fragment)
+    if not normalized:
+        return True
+    if any(normalized in text for text in normalized_evidence):
+        return True
+    parts = [normalize_for_match(part) for part in _ELLIPSIS_RE.split(fragment)]
+    parts = [part for part in parts if part]
+    if len(parts) <= 1:
+        return False
+    return all(any(part in text for text in normalized_evidence) for part in parts)
+
+
 def normalize_candidate(
     item: Any,
     *,
@@ -478,8 +502,7 @@ def normalize_candidate(
     evidence = _evidence_texts(evidence_ids, comments_by_id)
     normalized_evidence = [normalize_for_match(text) for text in evidence]
     for fragment in quoted_fragments(style):
-        normalized_fragment = normalize_for_match(fragment)
-        if normalized_fragment and not any(normalized_fragment in text for text in normalized_evidence):
+        if not _fragment_in_evidence(fragment, normalized_evidence):
             return None, f"引用的「{fragment}」不在证据评论里"
 
     formulaic, reason = is_formulaic_expression(style, evidence)
